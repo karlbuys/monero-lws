@@ -151,7 +151,7 @@ LWS_CASE("rest_server")
     std::string message =
       "{\"address\":\"" + address + "\",\"view_key\":\"" + viewkey + "\",\"create_account\":true,\"generated_locally\":true}";
     std::string response = invoke(client, "/login", message);
-    EXPECT(response == "{\"new_address\":true,\"generated_locally\":true}");
+    EXPECT(response == "{\"new_address\":true,\"generated_locally\":true,\"lookahead\":true}");
 
     auto account = get_account();
     EXPECT(account.id == lws::db::account_id(1));
@@ -219,10 +219,20 @@ LWS_CASE("rest_server")
         "{\"import_fee\":\"0\","
         "\"status\":\"Accepted, waiting for approval\","
         "\"new_request\":true,"
-        "\"request_fulfilled\":false}"
+        "\"request_fulfilled\":false,"
+        "\"lookahead\":true}"
       );
 
-      EXPECT(db.accept_requests(lws::db::request::import_scan, {std::addressof(account_address), 1}));
+      EXPECT(db.accept_requests(lws::db::request::import_scan, {std::addressof(account_address), 1}, 0));
+      response = invoke(client, "/import_wallet_request", message);
+      EXPECT(response ==
+        "{\"import_fee\":\"0\","
+        "\"status\":\"Approved\","
+        "\"new_request\":false,"
+        "\"request_fulfilled\":true,"
+        "\"lookahead\":true}"
+      );
+
       response = invoke(client, "/get_address_info", message);
       EXPECT(response ==
         "{\"locked_funds\":\"0\","

@@ -255,17 +255,20 @@ namespace db
       rescan(block_id height, epee::span<const account_address> addresses);
 
     //! Add an account for later approval. For use with the login endpoint.
-    expect<std::vector<webhook_new_account>> creation_request(account_address const& address, crypto::secret_key const& key, account_flags flags) noexcept;
+    expect<std::vector<webhook_new_account>> creation_request(account_address const& address, crypto::secret_key const& key, account_flags flags, address_index lookahead) noexcept;
 
     /*!
       Request lock height of an existing account. No effect if the `start_height`
       is already older.
     */
-    expect<void> import_request(account_address const& address, block_id height) noexcept;
+    expect<void> import_request(account_address const& address, block_id height, address_index lookahead) noexcept;
+
+    //! Shrink but not expand lookahead for `address`.
+    expect<void> shrink_lookahead(account_address const& address, const address_index& lookahead) noexcept; 
 
     //! Accept requests by `addresses` of type `req`. \return Accepted addresses.
     expect<std::vector<account_address>>
-      accept_requests(request req, epee::span<const account_address> addresses);
+      accept_requests(request req, epee::span<const account_address> addresses, std::uint32_t max_subaddresses);
 
     //! Reject requests by `addresses` of type `req`. \return Rejected addresses.
     expect<std::vector<account_address>>
@@ -310,6 +313,9 @@ namespace db
       */
     expect<std::vector<subaddress_dict>>
       upsert_subaddresses(account_id id, const account_address& address, const crypto::secret_key& view_key, std::vector<subaddress_dict> subaddrs, std::uint32_t max_subaddresses);
+
+    //! Mark lookahead as failed at specified height
+    expect<void> lookahead_fail(const account_address& address, block_id height);
 
     /*!
       Add webhook to be tracked in the database. The webhook will "call"

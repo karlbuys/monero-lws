@@ -290,19 +290,70 @@ namespace lws
     struct subaddress_reader
     {
       expect<db::storage_reader> reader;
+      std::optional<db::storage> disk;
       db::cursor::subaddress_indexes cur;
+      const std::uint32_t max_subaddresses;
 
-      subaddress_reader(std::optional<db::storage> const& disk, const bool enable_subaddresses)
-        : reader(common_error::kInvalidArgument), cur(nullptr)
+      subaddress_reader(std::optional<db::storage> const& disk_in, const std::uint32_t max_subaddresses)
+        : reader(common_error::kInvalidArgument), disk(), cur(nullptr), max_subaddresses(max_subaddresses)
       {
-        if (disk && enable_subaddresses)
-        {
+        if (disk_in)
+          disk = disk_in->clone();
+
+        if (max_subaddresses)
+          update_reader();
+      }
+
+      void update_reader()
+      {
+        if (disk)
           reader = disk->start_read();
-          if (!reader)
-            MERROR("Subadress lookup failure: " << reader.error().message());
-        }
+        if (!reader)
+          MERROR("Subadress lookup failure: " << reader.error().message());
       }
     };
+
+    void update_lookahead(const account& user, subaddress_reader& reader, const db::address_index& match, const db::block_id height)
+    {
+      const auto db_account = reader.reader->get_account(db::account_status::active, user.id());
+      if (!db_account)
+        throw std::runtime_error{"Failed to get account"};
+
+      if (db_account->lookahead.is_zero())
+        return;
+
+      if (!reader.disk)
+        throw std::runtime_error{"Bad DB handle in scanner"};
+
+      const auto add_and_clamp = [] (auto start, auto count)
+      {
+        static_assert(std::is_same<decltype(start), decltype(count)>());
+        if (std::numeric_limits<decltype(start)>::max() - count < start)
+          return std::numeric_limits<decltype(start)>::max();
+        return start + count;
+      };
+
+      std::vector<db::subaddress_dict> upsertions;
+      const auto start = to_uint(match.maj_i);
+      for (auto i = start; i < add_and_clamp(start, to_uint(db_account->lookahead.maj_i)); ++i)
+      {
+        const auto minor = to_uint(db_account->lookahead.min_i);
+        if (i == start)
+          upsertions.emplace_back(db::major_index(i), db::index_ranges{{db::index_range{db::minor_index(0), db::minor_index(add_and_clamp(to_uint(match.min_i), minor))}}});
+        else
+          upsertions.emplace_back(db::major_index(i), db::index_ranges{{db::index_range{db::minor_index(0), db::minor_index(minor)}}});
+      }
+
+      const auto upserted =
+        reader.disk->upsert_subaddresses(user.id(), user.db_address(), user.view_key(), std::move(upsertions), reader.max_subaddresses);
+      if (upserted)
+      {
+        if (!upserted->empty())
+          reader.update_reader(); // update reader after upsert added new addresses
+      }
+      else
+        MONERO_UNWRAP(reader.disk->lookahead_fail(user.db_address(), height));
+    }
 
     void scan_transaction_base(
       epee::span<lws::account> users,
@@ -470,6 +521,8 @@ namespace lws
                   MERROR("Failure when doing subaddress search: " << match.error().message());
                 continue; // to next available active_derived
               }
+
+              update_lookahead(user, reader, *match, height);
               found_pub = true;
               account_index = *match;
               break; // additional_derivations loop
@@ -578,7 +631,7 @@ namespace lws
       const auto time =
         boost::numeric_cast<std::uint64_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
 
-      subaddress_reader reader{std::optional<db::storage>{disk.clone()}, opts.enable_subaddresses};
+      subaddress_reader reader{std::optional<db::storage>{disk.clone()}, opts.max_subaddresses};
       send_webhook sender{disk, client, self};
       for (const auto& tx : parsed->txes)
         scan_transaction_base(users, db::block_id::txpool, time, crypto::hash{}, tx, fake_outs, reader, null_spend{}, sender);
@@ -827,7 +880,7 @@ namespace lws
             );
           }
 
-          subaddress_reader reader{disk, opts.enable_subaddresses};
+          subaddress_reader reader{disk, opts.max_subaddresses};
           db::block_difficulty::unsigned_int diff{};
           const db::block_id initial_height = db::block_id(fetched->start_height);
           for (auto block_data : boost::combine(blocks, indices))
@@ -1315,7 +1368,7 @@ namespace lws
   {
     if (has_shutdown())
       MONERO_THROW(common_error::kInvalidArgument, "this has shutdown");
-    if (!lws_server_addr.empty() && (opts.enable_subaddresses || opts.untrusted_daemon))
+    if (!lws_server_addr.empty() && (opts.max_subaddresses || opts.untrusted_daemon))
       MONERO_THROW(error::configuration, "Cannot use remote scanner with subaddresses or untrusted daemon");
 
     if (lws_server_addr.empty())

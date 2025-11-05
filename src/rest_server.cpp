@@ -262,6 +262,19 @@ namespace lws
       return {std::make_pair(user->second, std::move(*reader))};
     }
 
+    bool check_lookahead(connection_data& data, const db::address_index lookahead)
+    {
+      const auto minor = to_uint(lookahead.min_i);
+      if (minor)
+      {
+        const auto major = to_uint(lookahead.maj_i);
+        if (std::numeric_limits<std::uint32_t>::max() < major / minor)
+          return false;
+        return major * minor <= data.global->options.max_subaddresses;
+      }
+      return true;
+    }
+
     //! For endpoints that _sometimes_ generate async responses
     expect<epee::byte_slice> async_ready() noexcept
     { return epee::byte_slice{}; }
@@ -518,6 +531,7 @@ namespace lws
         resp.scanned_height = std::uint64_t(user->first.scan_height);
         resp.scanned_block_height = resp.scanned_height;
         resp.start_height = std::uint64_t(user->first.start_height);
+        resp.lookahead_fail = to_uint(user->first.lookahead_fail);
 
         std::vector<db::output::spend_meta_> metas{};
         metas.reserve(outputs->count());
@@ -592,6 +606,7 @@ namespace lws
         resp.start_height = std::uint64_t(user->first.start_height);
         resp.blockchain_height = std::uint64_t(last->id);
         resp.transaction_height = resp.blockchain_height;
+        resp.lookahead_fail = to_uint(user->first.lookahead_fail);
 
         // merge input and output info into a single set of txes.
 
@@ -1112,6 +1127,7 @@ namespace lws
             per_byte_fee,
             rpc->fee_mask,
             rpc::safe_uint64(received),
+            to_uint(user->first.lookahead_fail),
             std::move(unspent),
             rpc->fees,
             std::move(req.creds.key)
@@ -1316,7 +1332,20 @@ namespace lws
             return user.error();
 
           data.passed_login = true;
-          if (user->first.start_height <= db::block_id(req.from_height))
+          if (!check_lookahead(data, req.lookahead))
+            return {lws::error::max_subaddresses};
+
+          const auto expanded_depth = [&req] (const auto& record)
+          { return db::block_id(req.from_height) < record.start_height; };
+
+          const auto change_lookahead = [&req] (const auto& record)
+          {
+            return record.lookahead.maj_i != req.lookahead.maj_i ||
+              record.lookahead.min_i != req.lookahead.min_i;
+          };
+
+          const bool update_db_lookahead = change_lookahead(user->first);
+          if (!expanded_depth(user->first) && !update_db_lookahead)
             fulfilled = true;
           else
           {
@@ -1328,13 +1357,24 @@ namespace lws
               if (info != lmdb::error(MDB_NOTFOUND))
                 return info.error();
 
-              new_request = true;
+              // Shrink immediately if possible
+              if (user->first.lookahead.maj_i <= req.lookahead.maj_i && user->first.lookahead.min_i <= req.lookahead.min_i)
+              {
+                fulfilled = !expanded_depth(user->first);
+                new_request = !fulfilled;
+                if (update_db_lookahead)
+                  MONERO_CHECK(data.global->disk.clone().shrink_lookahead(req.creds.address, req.lookahead));
+              }
+              else
+                new_request = true;
             }
+            else
+              new_request = expanded_depth(*info) || change_lookahead(*info);
           }
         } // close reader
 
         if (new_request)
-          MONERO_CHECK(data.global->disk.clone().import_request(req.creds.address, db::block_id(req.from_height)));
+          MONERO_CHECK(data.global->disk.clone().import_request(req.creds.address, db::block_id(req.from_height), req.lookahead));
 
         const char* status = new_request ?
           "Accepted, waiting for approval" : (fulfilled ? "Approved" : "Waiting for Approval");
@@ -1374,15 +1414,18 @@ namespace lws
             return account.error();
         }
 
+        if (!check_lookahead(data, req.lookahead))
+          return {lws::error::max_subaddresses};
+
         const auto flags = req.generated_locally ? db::account_generated_locally : db::default_account;
-        const auto hooks = disk.creation_request(req.creds.address, req.creds.key, flags);
+        const auto hooks = disk.creation_request(req.creds.address, req.creds.key, flags, req.lookahead);
         if (!hooks)
           return hooks.error();
 
         if (data.global->options.auto_accept_creation)
         {
           data.passed_login = true;
-          const auto accepted = disk.accept_requests(db::request::create, {std::addressof(req.creds.address), 1});
+          const auto accepted = disk.accept_requests(db::request::create, {std::addressof(req.creds.address), 1}, data.global->options.max_subaddresses);
           if (!accepted)
             MERROR("Failed to move account " << db::address_string(req.creds.address) << " to available state: " << accepted.error());
         }
@@ -1750,6 +1793,7 @@ namespace lws
           return error;
       }
 
+      rpc::add_values(req.params, data.global->options); // add max_subaddresses
       db::storage disk = data.global->disk.clone();
       if (!data.global->options.disable_admin_auth)
       {
