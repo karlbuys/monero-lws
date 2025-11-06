@@ -34,6 +34,7 @@ add_subdirectory(db)
 add_subdirectory(net)
 add_subdirectory(rpc)
 add_subdirectory(util)
+add_subdirectory(ffi)
 
 # For both the server and admin utility.
 set(monero-lws-common_sources config.cpp error.cpp)
